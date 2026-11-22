@@ -22,7 +22,8 @@ ALERT_SECTIONS = ['A-B', 'A-C', 'A-D', 'B-C', 'B-D', 'C-D']
 ALERT_MS = 5000
 
 # ---- 通過の判定の値（実験に合わせてここを書き換える） ----
-# 地上局が0.1秒ごとに、GW 経由で届いた最新の12個の値で、6区間を往復2方向ずつ判定する。
+# 地上局が判定の周期ごとに、GW 経由で届いた最新の12個の値で、6区間を往復2方向ずつ判定する。
+# 判定の周期：新しい流れ（s a t b e）は記録中だけ BEACON_MS ごと、旧方式（g r）は0.1秒ごと。
 # 基準値の時間 X [秒]：基準値は、その方向の直前この秒数の RSSI の平均（今の値と未受信の0は含めない）。
 # その方向を最初に受信してからこの秒数たつまでは判定しない。
 PASS_X_S = 10
@@ -35,6 +36,12 @@ PASS_LO_DB = 2
 PASS_HI_DB = 2
 # 判定ルール：'both' ＝ 2方向とも反応ありで検知、'one' ＝ 2方向のどちらかが反応ありで検知。
 PASS_RULE = 'both'
+
+# ---- BEACON（ここを書き換える） ----
+# BEACON の周期 [ms]：ノードの BEACON_MS と同じ値にする。
+BEACON_MS = 50
+# 古い値の時間 [ms]：その送り主の BEACON がこの時間届かなければ、12個の値のうちその3つを 0（未受信）とする（新しい流れだけ）。
+STALE_MS = 1000
 
 VERSION = '2.0'
 NODES = 'ABCD'
@@ -58,6 +65,8 @@ DESIGNATE_KEEP_MS = 1000
 GWSEL_WINDOW_MS = 5000
 GWSEL_SHOW_MS = 1000
 ASK_MS = 15000
+TEST_MS = 10000
+LINE_MS = 100
 
 SD_MOUNT = '/sd'
 SD_SLOT = 2
@@ -75,8 +84,13 @@ GW_NONE = 7
 BCAST = b'\xff' * 6
 CODE_GO = 0x10
 CODE_DESIGNATE = 0x20
+CODE_TEST = 0x30
+CODE_REC_ON = 0x40
+CODE_REC_OFF = 0x50
 CODE_SELECT = 0x60
+CODE_MASK = 0xF0
 NO_MASK = 0x0F
+CMD_NAMES = {CODE_GO: 'GO', CODE_DESIGNATE: 'DESIGNATE', CODE_TEST: 'TEST', CODE_REC_ON: 'REC_ON', CODE_REC_OFF: 'REC_OFF', CODE_SELECT: 'SELECT'}
 
 MODE_OLD = 'old'
 MODE_NEW = 'new'
@@ -85,8 +99,12 @@ ST_GO = 'スタート送信中'
 ST_SEL = '選定中'
 ST_DG = '指名送信中'
 ST_DONE = '指名済み'
-LATER_KEYS = 'tbe'
-ZEN = dict(zip('0123456789-.ABCD', '０１２３４５６７８９－．ＡＢＣＤ'))
+ST_TEST = '記録試験中'
+ST_REC = '記録中'
+ST_END = '記録終了送信中'
+KEY_NAMES = {'s': 'スタート', 'a': 'GW 指名', 't': '記録試験', 'b': '記録開始', 'e': '記録終了'}
+ERR_TEXT = {'LOG OFF: SDCard not supported': 'この地上局は microSD を使えません', 'LOG OFF: no SD card': 'microSD がありません', 'LOG OFF: SD not FAT32': 'microSD が FAT32 ではありません', 'LOG OFF: SD full': 'microSD がいっぱいです', 'LOG OFF: write error': 'microSD に書けません'}
+ZEN =dict(zip('0123456789-.ABCD', '０１２３４５６７８９－．ＡＢＣＤ'))
 
 N = len(NODES)
 M = N - 1
@@ -143,7 +161,7 @@ def log_names(n):
     return ['GS_%03d.csv' % n] + ['GS_%03d_%s.csv' % (n, s) for s in RAW_NAMES] + ['GS_%03d_PASS.csv' % n]
 
 
-def decode(msg):
+def decode(msg, new=False):
     n = len(msg)
     if n == LEN_BEACON:
         v = struct.unpack(FMT_BEACON, msg)
@@ -153,6 +171,10 @@ def decode(msg):
             return h & 3, 'BEACON', v
     elif n == 1 and msg[0] == START_CODE:
         return None, 'START', None
+    elif n == 1 and new:
+        k = msg[0] & CODE_MASK
+        if k in CMD_NAMES and (k not in (CODE_DESIGNATE, CODE_SELECT) or msg[0] & NO_MASK < N):
+            return None, CMD_NAMES[k], None
     return None, '?', None
 
 
@@ -238,6 +260,13 @@ class Station:
         self.next_keep = time.ticks_ms()
         self.sel = [[] for _ in range(N)]
         self.next_gwsel = time.ticks_ms()
+        self.test_no = os.urandom(1)[0] & NO_MASK
+        self.rec_no = os.urandom(1)[0] & NO_MASK
+        self.recorded = False
+        self.test_end = time.ticks_ms()
+        self.next_line = time.ticks_ms()
+        self.val_at = [None] * N
+        self.log_no = 0
 
     def send(self, pkt):
         try:
@@ -270,9 +299,7 @@ class Station:
             self.ng('知らないコマンドです')
 
     def new_command(self, key, parts):
-        if key in LATER_KEYS:
-            self.ng('%s はまだ使えません' % key)
-        elif key in 'yn':
+        if key in 'yn':
             if self.ask is None:
                 self.ng('確認待ちのコマンドはありません')
             elif key == 'y':
@@ -283,9 +310,15 @@ class Station:
             self.ng('確認待ちです。y か n を打ってください')
         elif self.burst is not None:
             self.ng('送信中です。終わるまで待ってください')
+        elif key == 'e':
+            self.command_e()
+        elif self.state == ST_REC:
+            self.ng('記録中は %s を使えません。e で終えてからにしてください' % key)
         elif key == 's':
             self.ask_for('s', None, 'スタートを送ります（０．１秒ごとに５秒）')
-        elif self.state not in (ST_SEL, ST_DONE):
+        elif key in 'tb':
+            self.command_tb(key)
+        elif self.state not in (ST_SEL, ST_DONE, ST_TEST):
             self.ng('a はスタートのあとに使えます')
         elif len(parts) > 2 or (len(parts) == 2 and (len(parts[1]) != 1 or parts[1].upper() not in NODES)):
             self.ng('ノードは %s のどれかです' % ' '.join(NODES))
@@ -297,13 +330,38 @@ class Station:
                 return
             self.ask_for('a', g, 'GW 指名 %s を送ります（推薦 %s）（０．１秒ごとに３秒、そのあと１秒ごと）' % (node_z(g), node_z(rec)))
 
+    def command_tb(self, key):
+        if self.state not in (ST_DONE, ST_TEST):
+            self.ng('%s は GW を指名したあとに使えます' % key)
+        elif key == 't':
+            self.ask_for('t', None, '記録試験を送ります（０．１秒ごとに３秒）')
+        else:
+            err = self.sd_check()
+            pre = '' if err is None else '%s。保存せずに' % err
+            self.ask_for('b', None, '%s記録開始を送ります（０．１秒ごとに３秒）' % pre)
+
+    def command_e(self):
+        if not self.recorded:
+            self.ng('e は記録を始めたあとに使えます')
+        elif self.state not in (ST_DONE, ST_TEST, ST_REC):
+            self.ng('e は GW を指名したあとに使えます')
+        else:
+            again = '' if self.state == ST_REC else 'もう一度'
+            self.ask_for('e', None, '記録終了を%s送ります（記録 番号%s、０．１秒ごとに３秒）' % (again, zen(str(self.rec_no))))
+
+    def sd_check(self):
+        if not hasattr(machine, 'SDCard'):
+            return ERR_TEXT['LOG OFF: SDCard not supported']
+        msg = self.mount_sd()
+        return None if msg is None else ERR_TEXT.get(msg, msg)
+
     def ask_for(self, key, g, text):
         self.ask = (key, g)
         self.ask_end = time.ticks_add(time.ticks_ms(), ASK_MS)
         print('#ASK %s。y で送信、n でやめる' % text)
 
     def ask_name(self):
-        return 'スタート' if self.ask[0] == 's' else 'GW 指名'
+        return KEY_NAMES[self.ask[0]]
 
     def cancel(self, note):
         name = self.ask_name()
@@ -322,12 +380,64 @@ class Station:
             self.start_burst(bytes([CODE_GO + self.go_no]), GO_SEND_MS, 'GO')
             print('#SEND スタート 番号%s' % zen(str(self.go_no)))
             self.set_state(ST_GO)
-        else:
+        elif key == 'a':
             self.gw = g
             self.dg = g
             self.start_burst(bytes([CODE_DESIGNATE + g]), CMD_SEND_MS, 'DESIGNATE')
             print('#SEND GW 指名 %s' % node_z(g))
             self.set_state(ST_DG)
+        elif key == 't':
+            self.test_no = (self.test_no + 1) & NO_MASK
+            self.clear_vals()
+            self.test_end = time.ticks_add(time.ticks_ms(), CMD_SEND_MS + TEST_MS)
+            self.next_line = time.ticks_ms()
+            self.start_burst(bytes([CODE_TEST + self.test_no]), CMD_SEND_MS, 'TEST')
+            print('#SEND 記録試験 番号%s' % zen(str(self.test_no)))
+            self.set_state(ST_TEST)
+        elif key == 'b':
+            self.rec_no = (self.rec_no + 1) & NO_MASK
+            self.recorded = True
+            print('#SEND 記録開始 番号%s' % zen(str(self.rec_no)))
+            now = time.ticks_ms()
+            self.start_log(now)
+            if self.f is not None:
+                print('#FILE GS_%s に保存を始めました' % zen('%03d' % self.log_no))
+            self.clear_vals()
+            self.refs = [Ref() for _ in range(N * M)]
+            self.pass_at = [None] * len(SECTIONS)
+            self.alert_at = [None] * len(ALERT_SECTIONS)
+            self.next_judge = now
+            self.next_line = now
+            self.start_burst(bytes([CODE_REC_ON + self.rec_no]), CMD_SEND_MS, 'REC_ON')
+            self.set_state(ST_REC)
+        else:
+            print('#SEND 記録終了 番号%s' % zen(str(self.rec_no)))
+            self.start_burst(bytes([CODE_REC_OFF + self.rec_no]), CMD_SEND_MS, 'REC_OFF')
+            self.set_state(ST_END)
+
+    def clear_vals(self):
+        self.vals = [0] * (N * M)
+        self.val_at = [None] * N
+
+    def cur_vals(self):
+        if self.mode != MODE_NEW:
+            return self.vals
+        now = time.ticks_ms()
+        ok = [a is not None and time.ticks_diff(now, a) < STALE_MS for a in self.val_at]
+        return [self.vals[i] if ok[i // M] else 0 for i in range(N * M)]
+
+    def log_off(self, text):
+        if self.mode == MODE_NEW:
+            print('#ERR %s。保存せずに続けます' % ERR_TEXT.get(text, text))
+        else:
+            print(text)
+
+    def time_text(self, t):
+        if self.mode == MODE_NEW:
+            d = (t + BEACON_MS // 2) // BEACON_MS * BEACON_MS // 10
+            return '%d.%02d' % (d // 100, d % 100)
+        d = (t + 50) // 100
+        return '%d.%d' % (d // 10, d % 10)
 
     def start_burst(self, pkt, ms, kind):
         self.burst = (pkt, kind)
@@ -352,7 +462,11 @@ class Station:
         s = self.state
         if s == ST_GO:
             s += ' 番号' + zen(str(self.go_no))
-        elif s in (ST_DG, ST_DONE):
+        elif s == ST_TEST:
+            s += ' 番号' + zen(str(self.test_no))
+        elif s in (ST_REC, ST_END):
+            s += ' 番号' + zen(str(self.rec_no))
+        if self.state in (ST_DG, ST_DONE, ST_TEST, ST_REC, ST_END):
             s += ' GW ' + node_z(self.dg)
         print('#STATE ' + s)
 
@@ -396,18 +510,13 @@ class Station:
         if self.burst is not None:
             if time.ticks_diff(now, self.burst_end) >= 0:
                 self.burst = None
-                if self.state == ST_GO:
-                    self.next_gwsel = now
-                    self.set_state(ST_SEL)
-                else:
-                    self.next_keep = time.ticks_add(now, DESIGNATE_KEEP_MS)
-                    self.set_state(ST_DONE)
+                self.burst_done(now)
             elif time.ticks_diff(now, self.next_send) >= 0:
                 self.send_new(*self.burst)
                 self.next_send = time.ticks_add(self.next_send, SEND_GAP_MS)
                 if time.ticks_diff(now, self.next_send) >= 0:
                     self.next_send = time.ticks_add(now, SEND_GAP_MS)
-        elif self.state == ST_DONE and time.ticks_diff(now, self.next_keep) >= 0:
+        elif self.dg is not None and time.ticks_diff(now, self.next_keep) >= 0:
             self.send_new(bytes([CODE_DESIGNATE + self.dg]), 'DESIGNATE')
             self.next_keep = time.ticks_add(self.next_keep, DESIGNATE_KEEP_MS)
             if time.ticks_diff(now, self.next_keep) >= 0:
@@ -417,6 +526,27 @@ class Station:
             self.next_gwsel = time.ticks_add(self.next_gwsel, GWSEL_SHOW_MS)
             if time.ticks_diff(now, self.next_gwsel) >= 0:
                 self.next_gwsel = time.ticks_add(now, GWSEL_SHOW_MS)
+        if self.state == ST_TEST and self.burst is None and time.ticks_diff(now, self.test_end) >= 0:
+            self.set_state(ST_DONE)
+        if self.state in (ST_TEST, ST_REC) and time.ticks_diff(now, self.next_line) >= 0:
+            vals = self.cur_vals()
+            print(' '.join(['%s:%d' % (COLS[i], vals[i]) for i in range(N * M)]) + (self.alert_text() if self.state == ST_REC else ''))
+            self.next_line = time.ticks_add(self.next_line, LINE_MS)
+            if time.ticks_diff(now, self.next_line) >= 0:
+                self.next_line = time.ticks_add(now, LINE_MS)
+
+    def burst_done(self, now):
+        if self.state == ST_GO:
+            self.next_gwsel = now
+            self.set_state(ST_SEL)
+        elif self.state == ST_DG:
+            self.next_keep = time.ticks_add(now, DESIGNATE_KEEP_MS)
+            self.set_state(ST_DONE)
+        elif self.state == ST_END:
+            if self.f is not None:
+                self.close_log()
+                print('#FILE GS_%s を閉じました' % zen('%03d' % self.log_no))
+            self.set_state(ST_DONE)
 
     def old_command(self, cmd):
         t = time.ticks_ms()
@@ -470,17 +600,18 @@ class Station:
     def start_log(self, t0):
         self.close_log()
         if not hasattr(machine, 'SDCard'):
-            print('LOG OFF: SDCard not supported')
+            self.log_off('LOG OFF: SDCard not supported')
             return
         msg = self.mount_sd()
         if msg:
-            print(msg)
+            self.log_off(msg)
             return
         try:
             names = os.listdir(SD_MOUNT)
             n = 0
             while [s for s in log_names(n) if s in names]:
                 n += 1
+            self.log_no = n
             files = log_names(n)
             self.f = open('%s/%s' % (SD_MOUNT, files[0]), 'w')
             self.f.write('time_s,gw,' + ','.join(COLS) + '\n')
@@ -500,7 +631,7 @@ class Station:
         self.last_flush = time.ticks_ms()
 
     def log_fail(self, e):
-        print('LOG OFF: SD full' if err_no(e) == ERR_NOSPC else 'LOG OFF: write error')
+        self.log_off('LOG OFF: SD full' if err_no(e) == ERR_NOSPC else 'LOG OFF: write error')
         self.close_log()
         self.unmount_sd()
 
@@ -528,8 +659,7 @@ class Station:
     def log_row(self, sid, vals):
         if self.f is None:
             return
-        d = (time.ticks_diff(time.ticks_ms(), self.log_t0) + 50) // 100
-        self.write(self.f, '%d.%d,%s,%s\n' % (d // 10, d % 10, NODES[sid], ','.join([str(x) for x in vals])))
+        self.write(self.f, '%s,%s,%s\n' % (self.time_text(time.ticks_diff(time.ticks_ms(), self.log_t0)), NODES[sid], ','.join([str(x) for x in vals])))
 
     def raw_row(self, idx, rssi, kind, pkt, extra, at=None):
         if self.f is None:
@@ -540,14 +670,13 @@ class Station:
         hexs = binascii.hexlify(pkt).decode().upper()
         self.write(self.raw[idx], '%d,%s,%s,%s,%d,%s,%s\n' % (time.ticks_diff(at, self.log_t0), gw, rssi, kind, len(pkt), hexs, ','.join(extra)))
 
-    def pass_row(self, now, k, hf, bf, hr, br):
+    def pass_row(self, now, k, hf, bf, hr, br, vals):
         if self.pf is None:
             return
         f, r = SEC_DIRS[k]
         t = time.ticks_diff(now, self.log_t0)
-        d = (t + 50) // 100
         gw = '-' if self.gw is None else NODES[self.gw]
-        self.write(self.pf, '%d.%d,%d,%s,%s,%d,%s,%s,%d,%s,%s\n' % (d // 10, d % 10, t, gw, SEC_NAMES[k], self.vals[f], base_text(hf, bf), hit_text(hf), self.vals[r], base_text(hr, br), hit_text(hr)))
+        self.write(self.pf, '%s,%d,%s,%s,%d,%s,%s,%d,%s,%s\n' % (self.time_text(t), t, gw, SEC_NAMES[k], vals[f], base_text(hf, bf), hit_text(hf), vals[r], base_text(hr, br), hit_text(hr)))
 
     def close_log(self):
         for g in [self.f, self.pf] + self.raw:
@@ -598,13 +727,17 @@ class Station:
             self.next_show = time.ticks_add(time.ticks_ms(), MEASURE_SHOW_MS)
 
     def judge(self):
+        if self.mode == MODE_NEW and self.state != ST_REC:
+            return
+        gap = BEACON_MS if self.mode == MODE_NEW else JUDGE_MS
         if time.ticks_diff(time.ticks_ms(), self.next_judge) < 0:
             return
-        self.next_judge = time.ticks_add(self.next_judge, JUDGE_MS)
-        if time.ticks_diff(time.ticks_ms(), self.next_judge) > JUDGE_MS:
-            self.next_judge = time.ticks_add(time.ticks_ms(), JUDGE_MS)
+        self.next_judge = time.ticks_add(self.next_judge, gap)
+        if time.ticks_diff(time.ticks_ms(), self.next_judge) > gap:
+            self.next_judge = time.ticks_add(time.ticks_ms(), gap)
         now = time.ticks_ms()
-        res = [self.refs[d].judge(now, self.vals[d]) for d in range(N * M)]
+        vals = self.cur_vals()
+        res = [self.refs[d].judge(now, vals[d]) for d in range(N * M)]
         for k in range(len(SECTIONS)):
             f, r = SEC_DIRS[k]
             hf, bf = res[f]
@@ -617,7 +750,7 @@ class Station:
                 for i, p in enumerate(ALERT_PAIRS):
                     if p == list(SECTIONS[k]):
                         self.alert_at[i] = now
-                self.pass_row(now, k, hf, bf, hr, br)
+                self.pass_row(now, k, hf, bf, hr, br, vals)
 
     def alert_text(self):
         now = time.ticks_ms()
@@ -640,7 +773,7 @@ class Station:
             if p is not None:
                 self.sel[sid].append((time.ticks_ms(), p[0]))
                 self.prune(sid, time.ticks_ms())
-        origin, kind, v = decode(msg)
+        origin, kind, v = decode(msg, self.mode == MODE_NEW)
         if self.measuring and kind == 'BEACON' and origin == sid:
             p = self.e.peers_table.get(m)
             if p is not None:
@@ -659,6 +792,10 @@ class Station:
             b = origin * M
             for k in range(M):
                 self.vals[b + k] = v[1 + k]
+            if self.mode == MODE_NEW:
+                self.val_at[origin] = time.ticks_ms()
+                self.log_row(sid, self.cur_vals())
+                return
             self.log_row(sid, self.vals)
             if self.measuring or self.holding:
                 return
