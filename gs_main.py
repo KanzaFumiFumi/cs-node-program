@@ -36,6 +36,7 @@ PASS_HI_DB = 2
 # 判定ルール：'both' ＝ 2方向とも反応ありで検知、'one' ＝ 2方向のどちらかが反応ありで検知。
 PASS_RULE = 'both'
 
+VERSION = '2.0'
 NODES = 'ABCD'
 CHANNEL = 6
 RECV_TIMEOUT_MS = 50
@@ -50,6 +51,13 @@ FLUSH_MS = 1000
 JUDGE_MS = 100
 PASS_X_MS = round(PASS_X_S * 1000)
 PASS_Y_MS = round(PASS_Y_S * 1000)
+SEND_GAP_MS = 100
+GO_SEND_MS = 5000
+CMD_SEND_MS = 3000
+DESIGNATE_KEEP_MS = 1000
+GWSEL_WINDOW_MS = 5000
+GWSEL_SHOW_MS = 1000
+ASK_MS = 15000
 
 SD_MOUNT = '/sd'
 SD_SLOT = 2
@@ -65,6 +73,20 @@ START_CODE = 0x02
 RESET_CODE = 0xFF
 GW_NONE = 7
 BCAST = b'\xff' * 6
+CODE_GO = 0x10
+CODE_DESIGNATE = 0x20
+CODE_SELECT = 0x60
+NO_MASK = 0x0F
+
+MODE_OLD = 'old'
+MODE_NEW = 'new'
+ST_IDLE = '待機'
+ST_GO = 'スタート送信中'
+ST_SEL = '選定中'
+ST_DG = '指名送信中'
+ST_DONE = '指名済み'
+LATER_KEYS = 'tbe'
+ZEN = dict(zip('0123456789-.ABCD', '０１２３４５６７８９－．ＡＢＣＤ'))
 
 N = len(NODES)
 M = N - 1
@@ -107,6 +129,14 @@ def setup_espnow():
 
 def err_no(e):
     return e.args[0] if e.args else None
+
+
+def zen(s):
+    return ''.join([ZEN.get(c, c) for c in s])
+
+
+def node_z(i):
+    return '―' if i is None else zen(NODES[i])
 
 
 def log_names(n):
@@ -196,6 +226,18 @@ class Station:
         self.pass_at = [None] * len(SECTIONS)
         self.next_judge = time.ticks_ms()
         self.pf = None
+        self.mode = None
+        self.state = ST_IDLE
+        self.ask = None
+        self.ask_end = time.ticks_ms()
+        self.go_no = os.urandom(1)[0] & NO_MASK
+        self.burst = None
+        self.burst_end = time.ticks_ms()
+        self.next_send = time.ticks_ms()
+        self.dg = None
+        self.next_keep = time.ticks_ms()
+        self.sel = [[] for _ in range(N)]
+        self.next_gwsel = time.ticks_ms()
 
     def send(self, pkt):
         try:
@@ -204,8 +246,180 @@ class Station:
             pass
 
     def on_command(self, line):
+        parts = line.strip().lower().split()
+        if not parts:
+            return
+        key = parts[0]
+        if key == 'v':
+            self.show_ver()
+        elif len(parts) > 1 and key != 'a':
+            self.ng('知らないコマンドです')
+        elif key in 'gr' and len(key) == 1:
+            if self.mode == MODE_NEW:
+                self.ng('新しい流れ（s）を使っているので %s は使えません。地上局を再起動すると選び直せます' % key)
+            elif self.ask is not None:
+                self.ng('確認待ちです。y か n を打ってください')
+            else:
+                self.old_command(key)
+        elif key in 'satbeyn' and len(key) == 1:
+            if self.mode == MODE_OLD:
+                self.ng('旧方式（g・r）を使っているので %s は使えません。地上局を再起動すると選び直せます' % key)
+            else:
+                self.new_command(key, parts)
+        else:
+            self.ng('知らないコマンドです')
+
+    def new_command(self, key, parts):
+        if key in LATER_KEYS:
+            self.ng('%s はまだ使えません' % key)
+        elif key in 'yn':
+            if self.ask is None:
+                self.ng('確認待ちのコマンドはありません')
+            elif key == 'y':
+                self.confirm()
+            else:
+                self.cancel('')
+        elif self.ask is not None:
+            self.ng('確認待ちです。y か n を打ってください')
+        elif self.burst is not None:
+            self.ng('送信中です。終わるまで待ってください')
+        elif key == 's':
+            self.ask_for('s', None, 'スタートを送ります（０．１秒ごとに５秒）')
+        elif self.state not in (ST_SEL, ST_DONE):
+            self.ng('a はスタートのあとに使えます')
+        elif len(parts) > 2 or (len(parts) == 2 and (len(parts[1]) != 1 or parts[1].upper() not in NODES)):
+            self.ng('ノードは %s のどれかです' % ' '.join(NODES))
+        else:
+            rec = self.recommend()
+            g = NODES.index(parts[1].upper()) if len(parts) == 2 else rec
+            if g is None:
+                self.ng('推薦がありません。a %s のようにノードを選んでください' % NODES[1])
+                return
+            self.ask_for('a', g, 'GW 指名 %s を送ります（推薦 %s）（０．１秒ごとに３秒、そのあと１秒ごと）' % (node_z(g), node_z(rec)))
+
+    def ask_for(self, key, g, text):
+        self.ask = (key, g)
+        self.ask_end = time.ticks_add(time.ticks_ms(), ASK_MS)
+        print('#ASK %s。y で送信、n でやめる' % text)
+
+    def ask_name(self):
+        return 'スタート' if self.ask[0] == 's' else 'GW 指名'
+
+    def cancel(self, note):
+        name = self.ask_name()
+        self.ask = None
+        print('#CANCEL %sをやめました%s' % (name, note))
+
+    def confirm(self):
+        key, g = self.ask
+        self.ask = None
+        self.mode = MODE_NEW
+        if key == 's':
+            self.go_no = (self.go_no + 1) & NO_MASK
+            self.gw = None
+            self.dg = None
+            self.sel = [[] for _ in range(N)]
+            self.start_burst(bytes([CODE_GO + self.go_no]), GO_SEND_MS, 'GO')
+            print('#SEND スタート 番号%s' % zen(str(self.go_no)))
+            self.set_state(ST_GO)
+        else:
+            self.gw = g
+            self.dg = g
+            self.start_burst(bytes([CODE_DESIGNATE + g]), CMD_SEND_MS, 'DESIGNATE')
+            print('#SEND GW 指名 %s' % node_z(g))
+            self.set_state(ST_DG)
+
+    def start_burst(self, pkt, ms, kind):
+        self.burst = (pkt, kind)
+        self.burst_end = time.ticks_add(time.ticks_ms(), ms)
+        self.next_send = time.ticks_ms()
+
+    def send_new(self, pkt, kind):
+        self.send(pkt)
+        self.raw_row(N, '', kind, pkt, EMPTY)
+
+    def ng(self, text):
+        print('#NG ' + text)
+
+    def set_state(self, s):
+        self.state = s
+        self.show_state()
+
+    def show_state(self):
+        if self.mode == MODE_OLD:
+            print('#STATE 旧方式（ノード v１．０） GW %s' % node_z(self.gw))
+            return
+        s = self.state
+        if s == ST_GO:
+            s += ' 番号' + zen(str(self.go_no))
+        elif s in (ST_DG, ST_DONE):
+            s += ' GW ' + node_z(self.dg)
+        print('#STATE ' + s)
+
+    def show_ver(self):
+        print('#VER 地上局 v%s 自由通信方式（新しい流れ s a t b e／ノード v１．０ は g r）' % zen(VERSION))
+        self.show_state()
+
+    def prune(self, i, now):
+        q = self.sel[i]
+        while q and time.ticks_diff(now, q[0][0]) >= GWSEL_WINDOW_MS:
+            q.pop(0)
+
+    def gwsel_stats(self):
+        now = time.ticks_ms()
+        out = []
+        for i in range(N):
+            self.prune(i, now)
+            q = self.sel[i]
+            out.append((len(q), sum([r for _, r in q]) / len(q) if q else None))
+        return out
+
+    def recommend(self):
+        best = None
+        for i, (c, a) in enumerate(self.gwsel_stats()):
+            if c and (best is None or a > best[1]):
+                best = (i, a)
+        return None if best is None else best[0]
+
+    def show_gwsel(self):
+        stats = self.gwsel_stats()
+        parts = []
+        for i, (c, a) in enumerate(stats):
+            parts.append('%s %s件 %s' % (node_z(i), zen(str(c)), zen('%.1f' % a)) if c else '%s ―' % node_z(i))
+        heard = len([1 for c, _ in stats if c])
+        print('#GWSEL %s｜台数 %s｜推薦 %s' % ('｜'.join(parts), zen(str(heard)), node_z(self.recommend())))
+
+    def new_update(self):
+        now = time.ticks_ms()
+        if self.ask is not None and time.ticks_diff(now, self.ask_end) >= 0:
+            self.cancel('（１５秒たちました）')
+        if self.burst is not None:
+            if time.ticks_diff(now, self.burst_end) >= 0:
+                self.burst = None
+                if self.state == ST_GO:
+                    self.next_gwsel = now
+                    self.set_state(ST_SEL)
+                else:
+                    self.next_keep = time.ticks_add(now, DESIGNATE_KEEP_MS)
+                    self.set_state(ST_DONE)
+            elif time.ticks_diff(now, self.next_send) >= 0:
+                self.send_new(*self.burst)
+                self.next_send = time.ticks_add(self.next_send, SEND_GAP_MS)
+                if time.ticks_diff(now, self.next_send) >= 0:
+                    self.next_send = time.ticks_add(now, SEND_GAP_MS)
+        elif self.state == ST_DONE and time.ticks_diff(now, self.next_keep) >= 0:
+            self.send_new(bytes([CODE_DESIGNATE + self.dg]), 'DESIGNATE')
+            self.next_keep = time.ticks_add(self.next_keep, DESIGNATE_KEEP_MS)
+            if time.ticks_diff(now, self.next_keep) >= 0:
+                self.next_keep = time.ticks_add(now, DESIGNATE_KEEP_MS)
+        if self.state == ST_SEL and time.ticks_diff(now, self.next_gwsel) >= 0:
+            self.show_gwsel()
+            self.next_gwsel = time.ticks_add(self.next_gwsel, GWSEL_SHOW_MS)
+            if time.ticks_diff(now, self.next_gwsel) >= 0:
+                self.next_gwsel = time.ticks_add(now, GWSEL_SHOW_MS)
+
+    def old_command(self, cmd):
         t = time.ticks_ms()
-        cmd = line.strip().lower()
         if cmd == 'r':
             if self.gw is not None:
                 pkt = bytes([RESET_CODE])
@@ -214,6 +428,7 @@ class Station:
                 self.raw_row(N, '', 'RESET', pkt, EMPTY, t)
         elif cmd == 'g':
             if not self.measuring:
+                self.mode = MODE_OLD
                 self.start_measure()
 
     def mount_sd(self):
@@ -420,6 +635,11 @@ class Station:
         if sid is None:
             return
         msg = bytes(msg)
+        if len(msg) == 1 and msg[0] == CODE_SELECT + sid:
+            p = self.e.peers_table.get(m)
+            if p is not None:
+                self.sel[sid].append((time.ticks_ms(), p[0]))
+                self.prune(sid, time.ticks_ms())
         origin, kind, v = decode(msg)
         if self.measuring and kind == 'BEACON' and origin == sid:
             p = self.e.peers_table.get(m)
@@ -458,7 +678,8 @@ class Station:
         if self.holding and time.ticks_diff(time.ticks_ms(), self.hold_end) >= 0:
             self.holding = False
         self.flush_log()
-        if self.gw is None:
+        self.new_update()
+        if self.mode == MODE_NEW or self.gw is None:
             return
         gap = ASSIGN_INTERVAL_MS if self.need_assign() else ASSIGN_KEEP_MS
         if time.ticks_diff(time.ticks_ms(), self.last_assign) < gap:
@@ -473,6 +694,7 @@ class Station:
 def main():
     e = setup_espnow()
     st = Station(e)
+    st.show_ver()
     keys = select.poll()
     keys.register(sys.stdin, select.POLLIN)
     try:
