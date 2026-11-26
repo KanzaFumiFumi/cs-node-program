@@ -21,7 +21,7 @@ BEACON_MS = 50
 # 古い値の時間 [ms]：その相手から最後に受けてからこの時間たった値は、BEACON に 0（未受信）として載せる。
 STALE_MS = 1000
 
-VERSION = '2.0'
+VERSION = '2.1'
 NODES = 'ABCD'
 CHANNEL = 6
 RECV_MS = 10
@@ -40,6 +40,7 @@ CODE_REC_OFF = 0x50
 CODE_SELECT = 0x60
 CODE_MASK = 0xF0
 NO_MASK = 0x0F
+CMD_NAMES = {CODE_GO: 'GO', CODE_DESIGNATE: 'DESIGNATE', CODE_TEST: 'TEST', CODE_REC_ON: 'REC_ON', CODE_REC_OFF: 'REC_OFF'}
 GW_NONE = 7
 BCAST = b'\xff' * 6
 
@@ -117,6 +118,8 @@ class Node:
         self.log_rows = 0
         self.last_flush = time.ticks_ms()
         self.shown = ''
+        self.seen = set()
+        self.pend = []
 
     def send(self, pkt):
         try:
@@ -154,7 +157,10 @@ class Node:
                 n += 1
             self.fname = '%s_%03d' % (NODE_ID, n)
             self.f = open(self.fname + '.csv', 'w')
-            self.f.write('time_ms,' + ','.join(COLS) + '\n')
+            self.f.write('time_ms,' + ','.join(COLS) + ',cmd,no,from\n')
+            for at, c, src in self.pend:
+                self.f.write(self.cmd_text(at, c, src))
+            self.pend = []
             self.f.flush()
         except OSError:
             self.close_log()
@@ -170,6 +176,26 @@ class Node:
         except OSError:
             pass
         self.f = None
+        self.seen = set()
+        self.pend = []
+
+    def cmd_text(self, at, c, src):
+        k = c & CODE_MASK
+        no = NODES[c & NO_MASK] if k == CODE_DESIGNATE else str(c & NO_MASK)
+        return '%d%s,%s,%s,%s\n' % (time.ticks_diff(at, self.t0), ',' * M, CMD_NAMES[k], no, src)
+
+    def note(self, c, src, now):
+        if c in self.seen:
+            return
+        self.seen.add(c)
+        if self.f is None:
+            self.pend.append((now, c, src))
+            return
+        try:
+            self.f.write(self.cmd_text(now, c, src))
+        except OSError:
+            self.close_log()
+            self.show()
 
     def log_row(self, now):
         if self.f is None:
@@ -184,7 +210,7 @@ class Node:
             cells.append('' if p is None else str(p[0]))
             self.logged[j] = h
         try:
-            self.f.write('%d,%s\n' % (time.ticks_diff(now, self.t0), ','.join(cells)))
+            self.f.write('%d,%s%s\n' % (time.ticks_diff(now, self.t0), ','.join(cells), ',' * M))
             self.log_rows += 1
             if time.ticks_diff(now, self.last_flush) >= FLUSH_MS:
                 self.f.flush()
@@ -244,12 +270,12 @@ class Node:
         self.base = time.ticks_ms()
         self.begin_beacon(ST_TEST)
 
-    def on_rec_on(self, c):
+    def on_rec_on(self, c, now):
         if c & NO_MASK == self.rec_no:
             return
         self.rec_no = c & NO_MASK
         self.close_log()
-        self.t0 = time.ticks_ms()
+        self.t0 = now
         self.base = self.t0
         self.logged = [None] * N
         self.begin_beacon(ST_REC)
@@ -278,6 +304,11 @@ class Node:
             return
         c = msg[0]
         k = c & CODE_MASK
+        now = time.ticks_ms()
+        src = 'GS' if from_gs else NODES[sid]
+        cmd = k in CMD_NAMES and (k != CODE_DESIGNATE or c & NO_MASK < N)
+        if cmd:
+            self.note(c, src, now)
         if from_gs and self.gw == ME and k in (CODE_TEST, CODE_REC_ON, CODE_REC_OFF):
             self.send(bytes([c]))
         if k == CODE_GO:
@@ -287,9 +318,11 @@ class Node:
         elif k == CODE_TEST:
             self.on_test(c)
         elif k == CODE_REC_ON:
-            self.on_rec_on(c)
+            self.on_rec_on(c, now)
         elif k == CODE_REC_OFF:
             self.on_rec_off(c)
+        if cmd:
+            self.note(c, src, now)
         self.show()
 
     def update(self):
