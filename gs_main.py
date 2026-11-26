@@ -30,10 +30,17 @@ PASS_X_S = 10
 # 通過1回の時間 Y [秒]：区間として最初に検知した時刻からこの秒数を通過1回とする。
 # この秒数たった時点でまだ検知していれば、そこから2回目とする。
 PASS_Y_S = 5
-# 下側閾値 [dB]：RSSI ≦ 基準値 − この値 なら反応あり。
-PASS_LO_DB = 2
-# 上側閾値 [dB]：RSSI ≧ 基準値 ＋ この値 なら反応あり。
-PASS_HI_DB = 2
+# 閾値の境目 [dBm]：方向ごとに、基準値がこの値より大きければ「強いとき」、この値以下なら「弱いとき」の閾値を使う。
+# 旧方式（g r）は境目で切り替えず、いつも「強いとき」の閾値を使う。
+PASS_SPLIT_DBM = -70
+# 強いときの下側閾値 [dB]：基準値 ＞ 境目 のとき、RSSI ≦ 基準値 − この値 なら反応あり。
+PASS_LO_DB_HIGH = 2
+# 強いときの上側閾値 [dB]：基準値 ＞ 境目 のとき、RSSI ≧ 基準値 ＋ この値 なら反応あり。
+PASS_HI_DB_HIGH = 2
+# 弱いときの下側閾値 [dB]：基準値 ≦ 境目 のとき、RSSI ≦ 基準値 − この値 なら反応あり。
+PASS_LO_DB_LOW = 2
+# 弱いときの上側閾値 [dB]：基準値 ≦ 境目 のとき、RSSI ≧ 基準値 ＋ この値 なら反応あり。
+PASS_HI_DB_LOW = 2
 # 判定ルール：'both' ＝ 2方向とも反応ありで検知、'one' ＝ 2方向のどちらかが反応ありで検知。
 PASS_RULE = 'both'
 
@@ -43,7 +50,7 @@ BEACON_MS = 50
 # 古い値の時間 [ms]：その送り主の BEACON がこの時間届かなければ、12個の値のうちその3つを 0（未受信）とする（新しい流れだけ）。
 STALE_MS = 1000
 
-VERSION = '2.0'
+VERSION = '2.1'
 NODES = 'ABCD'
 CHANNEL = 6
 RECV_TIMEOUT_MS = 50
@@ -201,7 +208,7 @@ class Ref:
         self.first = None
         self.ready = False
 
-    def judge(self, now, v):
+    def judge(self, now, v, split):
         while self.ts and time.ticks_diff(now, self.ts[0]) > PASS_X_MS:
             self.ts.pop(0)
             self.total -= self.vals.pop(0)
@@ -211,7 +218,11 @@ class Ref:
         base = 0
         if v != 0 and self.ready and self.ts:
             base = self.total / len(self.ts)
-            hit = v <= base - PASS_LO_DB or v >= base + PASS_HI_DB
+            if split and base <= PASS_SPLIT_DBM:
+                lo, hi = PASS_LO_DB_LOW, PASS_HI_DB_LOW
+            else:
+                lo, hi = PASS_LO_DB_HIGH, PASS_HI_DB_HIGH
+            hit = v <= base - lo or v >= base + hi
         if v != 0:
             self.ts.append(now)
             self.vals.append(v)
@@ -737,7 +748,7 @@ class Station:
             self.next_judge = time.ticks_add(time.ticks_ms(), gap)
         now = time.ticks_ms()
         vals = self.cur_vals()
-        res = [self.refs[d].judge(now, vals[d]) for d in range(N * M)]
+        res = [self.refs[d].judge(now, vals[d], self.mode == MODE_NEW) for d in range(N * M)]
         for k in range(len(SECTIONS)):
             f, r = SEC_DIRS[k]
             hf, bf = res[f]
